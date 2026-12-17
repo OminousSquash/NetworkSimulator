@@ -11,7 +11,9 @@ The total splits into two parts that explain *why* it is what it is:
     matched   = for each attempt, the quantity filled on both legs, times
                 (average sell price - average buy price): locked-in arbitrage
     inventory = total - matched: gains or losses from one-legged fills,
-                i.e. legging risk, which is what delay makes worse
+                i.e. legging risk, which is what delay makes worse. If the
+                firm unwinds, its unwind fills land here too: the cost of
+                closing a stray position at the market instead of holding it.
 
 All money is in ticks (1 tick = $0.01 at the assumed tick size).
 """
@@ -38,6 +40,8 @@ class PnL:
     one_leg: int              # attempts where exactly one leg filled
     no_legs: int              # attempts where neither leg filled
     fully_matched: int        # attempts where both legs filled the full quantity
+    unwinds: int = 0          # unwind orders sent
+    unwind_volume: int = 0    # shares traded by unwind orders
 
     def dollars(self, ticks: float, tick_size: float = 0.01) -> float:
         return ticks * tick_size
@@ -78,11 +82,15 @@ def firm_pnl(firm, trades: list[Trade], final_mid: float) -> PnL:
         else:
             none += 1
 
+    unwinds = getattr(firm.stats, "unwinds", [])
+    unwind_volume = sum(filled_qty[u.order_id] for u in unwinds)
+
     total = cash + position * final_mid
     return PnL(firm=firm.name, cash=cash, position=position, final_mid=final_mid,
                total=total, matched=matched, inventory=total - matched,
                fills=fills, volume=volume, attempts=len(firm.stats.attempts),
-               both_legs=both, one_leg=one, no_legs=none, fully_matched=full)
+               both_legs=both, one_leg=one, no_legs=none, fully_matched=full,
+               unwinds=len(unwinds), unwind_volume=unwind_volume)
 
 
 def all_firm_pnl(sim) -> list[PnL]:

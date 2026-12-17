@@ -34,10 +34,12 @@ TOP_LEVEL_KEYS = {"seed", "horizon", "params", "venues", "firms", "routers", "li
 REQUIRED_KEYS = {"seed", "horizon", "params", "venues"}
 FLOW_TYPES = {"synthetic"}       # "lobster" (replay) to come
 FIRM_KEYS = {"name", "strategy", "subscribe"}
-# Each strategy's optional parameters (all positive integers) and defaults.
+# Each strategy's optional parameters and defaults. The default's type says
+# what a value must be: a bool default means true/false, an int default a
+# positive integer.
 FIRM_STRATEGIES = {
     "recorder": {},
-    "arbitrage": {"min_edge": 1, "max_qty": 100, "max_position": 1000},
+    "arbitrage": {"min_edge": 1, "max_qty": 100, "max_position": 1000, "unwind": False},
 }
 FIRM_ID_BLOCK = 100_000_000  # each firm gets its own block of order ids
 LINK_KEYS = {"from", "to", "delay", "both_ways"}
@@ -97,9 +99,15 @@ def validate_config(cfg) -> None:
         extra = set(fm) - allowed
         if extra:
             raise ConfigError(f"firms[{i}] ({fm['name']}): unknown key(s) {sorted(extra)} for strategy {strategy!r}")
-        for key in FIRM_STRATEGIES[strategy]:
-            if key in fm and (isinstance(fm[key], bool) or not isinstance(fm[key], int) or fm[key] < 1):
-                raise ConfigError(f"firms[{i}] ({fm['name']}): {key} must be a positive integer, got {fm[key]!r}")
+        for key, default in FIRM_STRATEGIES[strategy].items():
+            if key not in fm:
+                continue
+            value = fm[key]
+            if isinstance(default, bool):
+                if not isinstance(value, bool):
+                    raise ConfigError(f"firms[{i}] ({fm['name']}): {key} must be true or false, got {value!r}")
+            elif isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ConfigError(f"firms[{i}] ({fm['name']}): {key} must be a positive integer, got {value!r}")
         subscribe = fm.get("subscribe")
         n_venues = len(subscribe) if isinstance(subscribe, list) else len(venues)
         if strategy == "arbitrage" and n_venues < 2:

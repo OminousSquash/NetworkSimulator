@@ -1,12 +1,16 @@
 import pytest
 
-from hftsim.firm.arbitrage import FIRM_ID_START, ArbitrageFirm
+from hftsim.firm.arbitrage import FIRM_ID_START, WAKE_EPSILON, ArbitrageFirm, UnwindCheck
 from hftsim.messages import NewOrder, Trade, TopOfBook
 
 
 class FakeSim:
     def __init__(self):
         self.time = 0.0
+        self.scheduled = []  # (time, endpoint, msg) the firm scheduled for itself
+
+    def schedule(self, t, name, msg):
+        self.scheduled.append((t, name, msg))
 
 
 class FakeNetwork:
@@ -157,3 +161,125 @@ def test_invalid_parameters():
         ArbitrageFirm(sim, "f", net, ["A", "B"], min_edge=0)
     with pytest.raises(TypeError):
         ArbitrageFirm(sim, "f", net, ["A", "B"]).receive(NewOrder(1, "BUY", 1, 1))
+
+
+# ------------------------------------------------------------------ unwind
+
+@pytest.fixture
+def unwinder():
+    sim = FakeSim()
+    net = FakeNetwork({"A": 0.001, "B": 0.002})
+    firm = ArbitrageFirm(sim, "firm", net, ["A", "B"], max_qty=50, unwind=True)
+    return sim, net, firm
+
+
+def _one_legged_attempt(sim, net, firm):
+    """A -> B attempt for 20 where only the buy at A fills: firm ends up long 20."""
+    firm.receive(tob("A", 100, 30, 101, 30))
+    firm.receive(tob("B", 103, 20, 104, 20))
+    buy_id = net.sent[0][1].order_id
+    sim.time = 0.002                                  # A's report back after 2 x 0.001
+    firm.receive(Trade(1, "A", buy_id, 7, 20, 101, "BUY", 0.001))
+    return buy_id
+
+
+def test_no_unwind_timer_when_disabled(setup):
+    sim, net, firm = setup
+    firm.receive(tob("A", 100, 30, 101, 30))
+    firm.receive(tob("B", 103, 20, 104, 20))
+    assert sim.scheduled == []
+
+
+def test_wake_up_scheduled_one_round_trip_after_send(unwinder):
+    sim, net, firm = unwinder
+    firm.receive(tob("A", 100, 30, 101, 30))
+    firm.receive(tob("B", 103, 20, 104, 20))
+    # The slower venue, B, sets the round trip: 2 x 0.002.
+    assert firm.pending_until == pytest.approx(0.004)
+    assert sim.scheduled[-1][0] == pytest.approx(0.004 + WAKE_EPSILON)
+    assert sim.scheduled[-1][1:] == ("firm", UnwindCheck())
+
+
+def test_does_not_unwind_while_reports_are_in_flight(unwinder):
+    sim, net, firm = unwinder
+    _one_legged_attempt(sim, net, firm)
+    assert firm.known_position == 20
+    sim.time = 0.003                                  # B's report not due until 0.004
+    firm.receive(tob("A", 100, 30, 101, 30, time=0.002))
+    assert len(net.sent) == 2 and firm.stats.unwinds == []
+
+
+def test_long_position_unwound_at_best_fresh_bid(unwinder):
+    sim, net, firm = unwinder
+    _one_legged_attempt(sim, net, firm)
+    sim.time = 0.003
+    firm.receive(tob("A", 99, 50, 101, 30, time=0.002))
+    firm.receive(tob("B", 100, 8, 102, 30, time=0.003))
+    sim.time = 0.004 + WAKE_EPSILON
+    firm.receive(UnwindCheck())
+    dst, order = net.sent[-1]
+    # B's bid of 100 beats A's 99; only the 8 shown there are offered.
+    assert (dst, order.side, order.price, order.quantity, order.ioc) == ("B", "SELL", 100, 8, True)
+    (u,) = firm.stats.unwinds
+    assert (u.venue, u.position_before, u.order_id) == ("B", 20, order.order_id)
+    assert firm.owns(order.order_id)
+
+
+def test_short_position_unwound_by_buying_at_lowest_ask(unwinder):
+    sim, net, firm = unwinder
+    firm.known_position = -15
+    firm.view["A"] = tob("A", 90, 5, 104, 50)
+    firm.receive(tob("B", 90, 5, 103, 50))
+    dst, order = net.sent[-1]
+    assert (dst, order.side, order.price, order.quantity) == ("B", "BUY", 103, 15)
+
+
+def test_equal_prices_prefer_nearer_venue(unwinder):
+    sim, net, firm = unwinder
+    firm.known_position = 10
+    firm.receive(tob("B", 100, 50, 110, 50))          # B alone: sells there at once
+    assert net.sent[-1][0] == "B"
+    net.sent.clear()
+    firm2 = ArbitrageFirm(sim, "f2", net, ["A", "B"], unwind=True)
+    firm2.known_position = 10
+    firm2.view["B"] = tob("B", 100, 50, 110, 50)
+    firm2.receive(tob("A", 100, 50, 110, 50))
+    assert net.sent[-1][0] == "A"                     # same bid, A is 1 ms away vs 2 ms
+
+
+def test_unwind_retries_after_a_miss(unwinder):
+    sim, net, firm = unwinder
+    firm.known_position = 10
+    firm.receive(tob("A", 100, 50, 110, 50))          # unwind to A, back by 0.002
+    assert len(firm.stats.unwinds) == 1
+    sim.time = 0.002 + WAKE_EPSILON                   # missed: no fill came back
+    firm.receive(UnwindCheck())
+    assert len(firm.stats.unwinds) == 1               # A's quote predates the order: not fresh
+    firm.receive(tob("A", 99, 50, 110, 50, time=0.0015))
+    assert len(firm.stats.unwinds) == 2 and net.sent[-1][1].price == 99
+
+
+def test_flat_firm_never_unwinds(unwinder):
+    sim, net, firm = unwinder
+    firm.receive(tob("A", 100, 50, 110, 50))
+    firm.receive(UnwindCheck())
+    assert firm.stats.unwinds == []
+
+
+def test_no_unwind_on_a_quote_arriving_with_the_other_legs_report():
+    """Equal delays: both legs' reports come back at the same instant. A's
+    report and quote are processed first; the firm must not unwind the +20
+    it briefly sees before B's sell report, from the same instant, arrives."""
+    sim, net = FakeSim(), FakeNetwork({"A": 0.001, "B": 0.001})
+    firm = ArbitrageFirm(sim, "firm", net, ["A", "B"], unwind=True)
+    firm.receive(tob("A", 100, 30, 101, 30))
+    firm.receive(tob("B", 103, 20, 104, 20))
+    buy_id, sell_id = net.sent[0][1].order_id, net.sent[1][1].order_id
+    sim.time = firm.pending_until                     # both reports due now
+    firm.receive(Trade(1, "A", buy_id, 7, 20, 101, "BUY", 0.001))
+    firm.receive(tob("A", 100, 30, 101, 10, time=0.001))
+    assert firm.stats.unwinds == []
+    firm.receive(Trade(2, "B", 8, sell_id, 20, 103, "SELL", 0.001))
+    sim.time = firm.pending_until + WAKE_EPSILON
+    firm.receive(UnwindCheck())
+    assert firm.known_position == 0 and firm.stats.unwinds == []

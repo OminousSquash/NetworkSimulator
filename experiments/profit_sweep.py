@@ -4,7 +4,11 @@ Two experiments, both starting from configs/arbitrage.yaml:
   asymmetric: A <-> firm fixed at 0.3 ms, B <-> firm varied
   symmetric:  both links set to the same delay, varied
 
-Every (experiment, delay, seed) is an independent run, so they run in
+Each is run in two variants of the firm:
+  hold:   inventory from missed legs is carried to the end
+  unwind: the firm closes stray inventory with IOC orders (unwind: true)
+
+Every (variant, experiment, delay, seed) is an independent run, so they run in
 parallel processes. One row per run is written to <out>/runs.csv.
 
     PYTHONPATH=src python3 experiments/profit_sweep.py --out results/profit_sweep
@@ -24,10 +28,17 @@ from hftsim.runner import build, load_config
 DELAYS = [0.0003, 0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0]  # seconds, one-way
 
 
-def configure(base: dict, experiment: str, delay: float, seed: int, horizon: float) -> dict:
+VARIANTS = ("hold", "unwind")
+
+
+def configure(base: dict, variant: str, experiment: str, delay: float, seed: int, horizon: float) -> dict:
     cfg = copy.deepcopy(base)
     cfg["seed"] = seed
     cfg["horizon"] = horizon
+    if variant not in VARIANTS:
+        raise ValueError(variant)
+    for firm in cfg["firms"]:
+        firm["unwind"] = variant == "unwind"
     links = {(l["from"], l["to"]): l for l in cfg["links"]}
     links[("B", "firm")]["delay"] = delay
     if experiment == "symmetric":
@@ -38,11 +49,11 @@ def configure(base: dict, experiment: str, delay: float, seed: int, horizon: flo
 
 
 def run_one(job) -> dict:
-    base, experiment, delay, seed, horizon = job
-    sim = build(configure(base, experiment, delay, seed, horizon))
+    base, variant, experiment, delay, seed, horizon = job
+    sim = build(configure(base, variant, experiment, delay, seed, horizon))
     sim.run()
     (p,) = all_firm_pnl(sim)
-    row = {"experiment": experiment, "delay_s": delay, "seed": seed, "horizon_s": horizon}
+    row = {"variant": variant, "experiment": experiment, "delay_s": delay, "seed": seed, "horizon_s": horizon}
     row.update(asdict(p))
     row["start_mid"] = sim.fundamental.mid_at(0.0)
     row["mid_change"] = p.final_mid - row["start_mid"]
@@ -72,11 +83,13 @@ def main() -> None:
     ap.add_argument("--seeds", type=int, default=20)
     ap.add_argument("--horizon", type=float, default=3600.0)
     ap.add_argument("--workers", type=int, default=None)
+    ap.add_argument("--variants", nargs="+", choices=VARIANTS, default=list(VARIANTS))
     args = ap.parse_args()
 
     base = load_config(args.config)
-    jobs = [(base, exp, d, seed, args.horizon)
-            for exp in ("asymmetric", "symmetric") for d in DELAYS for seed in range(args.seeds)]
+    jobs = [(base, var, exp, d, seed, args.horizon)
+            for var in args.variants for exp in ("asymmetric", "symmetric")
+            for d in DELAYS for seed in range(args.seeds)]
 
     started = time.perf_counter()
     with ProcessPoolExecutor(max_workers=args.workers) as pool:

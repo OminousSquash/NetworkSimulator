@@ -18,6 +18,17 @@ After sending, the firm will not act on a venue's quote until it has a
 snapshot produced at or after the moment its own order reached that venue.
 Otherwise it would see its own pre-trade quote again (the post-trade update
 is still in flight) and fire into liquidity it has already taken.
+
+Unwinding (optional, `unwind=True`): when a leg misses, the firm is left
+holding shares it never meant to keep. Without unwinding that inventory is
+carried to the end of the run and marked to the final mid, so profit depends
+on where the price happens to drift. With unwinding, the firm waits until
+every order it has in flight has had time to come back (one round trip
+after its latest send), so its known position is complete, and if it is not
+flat it sends an IOC order to close the position at the best price it can
+see: sell at the highest fresh bid if long, buy at the lowest fresh ask if
+short, at most the quantity shown. If that misses or only partly fills, it
+tries again after the next round trip.
 """
 
 from dataclasses import dataclass, field
@@ -26,6 +37,17 @@ from itertools import permutations
 from hftsim.messages import NewOrder, Trade, TopOfBook
 
 FIRM_ID_START = 1_000_000_000  # synthetic flow numbers its orders from 1 per venue
+
+# A self-addressed wake-up is scheduled this long after the last in-flight
+# report is due, so that report (which arrives at the same instant, up to
+# float rounding) is processed first. 1 ns is far below any link delay.
+WAKE_EPSILON = 1e-9
+
+
+@dataclass(frozen=True)
+class UnwindCheck:
+    """Timer message the firm schedules to itself: "your orders should all be
+    back by now; check whether you need to unwind"."""
 
 
 @dataclass
@@ -43,8 +65,21 @@ class Attempt:
 
 
 @dataclass
+class Unwind:
+    """One order sent to close inventory left by missed legs."""
+    time: float
+    venue: str
+    side: str
+    quantity: int
+    price: int
+    order_id: int
+    position_before: int  # known position when it was sent
+
+
+@dataclass
 class FirmStats:
     attempts: list[Attempt] = field(default_factory=list)
+    unwinds: list[Unwind] = field(default_factory=list)
     fills: list[Trade] = field(default_factory=list)  # own fills as reported by the trade feed
     skipped_position: int = 0  # opportunities skipped because of the position limit
 
@@ -52,7 +87,7 @@ class FirmStats:
 class ArbitrageFirm:
     def __init__(self, simulator, name: str, network, venues: list[str],
                  min_edge: int = 1, max_qty: int = 100, max_position: int = 1000,
-                 id_start: int = FIRM_ID_START):
+                 unwind: bool = False, id_start: int = FIRM_ID_START):
         if len(venues) < 2:
             raise ValueError(f"{name}: arbitrage needs at least two venues, got {venues}")
         if min_edge < 1:
@@ -66,6 +101,7 @@ class ArbitrageFirm:
         self.min_edge = min_edge
         self.max_qty = max_qty
         self.max_position = max_position
+        self.unwind = unwind
         self.id_start = id_start
         self._next_id = id_start
 
@@ -74,6 +110,8 @@ class ArbitrageFirm:
         # venue -> when the firm's latest order is expected to reach it. Quotes
         # produced before then do not reflect that order, so are not acted on.
         self.awaiting: dict[str, float] = {}
+        # When the reports for every order sent so far will have come back.
+        self.pending_until = float("-inf")  # nothing sent yet
         self.stats = FirmStats()
 
     # ------------------------------------------------------------ helpers
@@ -99,8 +137,11 @@ class ArbitrageFirm:
             if msg.venue in self.venues:
                 self.view[msg.venue] = msg
                 self._consider()
+                self._maybe_unwind()  # a new quote may be what an unwind was waiting for
         elif isinstance(msg, Trade):
             self._record_fill(msg)
+        elif isinstance(msg, UnwindCheck):
+            self._maybe_unwind()
         else:
             raise TypeError(f"{self.name}: unexpected message {msg!r}")
 
@@ -140,5 +181,50 @@ class ArbitrageFirm:
         self.network.send(self.name, sell_v, NewOrder(sell_id, "SELL", bid.bid_price, qty, ioc=True))
         self.stats.attempts.append(Attempt(now, buy_v, sell_v, qty, ask.ask_price, bid.bid_price,
                                            buy_id, sell_id, edge))
-        for v in (buy_v, sell_v):
+        self._sent_to(buy_v, sell_v)
+
+    def _sent_to(self, *venues: str) -> None:
+        """Book-keeping after sending orders to these venues."""
+        now = self.simulator.time
+        for v in venues:
             self.awaiting[v] = now + self.network.mean_delay(self.name, v)
+            back = now + self.network.mean_delay(self.name, v) + self.network.mean_delay(v, self.name)
+            if back > self.pending_until:
+                self.pending_until = back
+                if self.unwind:
+                    self.simulator.schedule(back + WAKE_EPSILON, self.name, UnwindCheck())
+
+    def _maybe_unwind(self) -> None:
+        """If nothing is in flight and the firm is not flat, send one IOC order
+        towards flat at the best fresh price. If no venue has a usable quote,
+        do nothing: the next quote that arrives calls this again."""
+        if not self.unwind or self.known_position == 0:
+            return
+        # Reports due exactly at pending_until may not all have been processed
+        # yet (two venues with equal delays report at the same instant), so the
+        # firm counts as busy until its wake-up at pending_until + WAKE_EPSILON.
+        if self.simulator.time < self.pending_until + WAKE_EPSILON:
+            return  # some report may still be on its way; a wake-up is scheduled
+        long = self.known_position > 0
+        best = None  # (key, venue, price, shown quantity)
+        for v in self.venues:
+            if not self._fresh(v):
+                continue
+            q = self.view[v]
+            price, shown = (q.bid_price, q.bid_quantity) if long else (q.ask_price, q.ask_quantity)
+            if price is None:
+                continue
+            # Best price first (highest bid / lowest ask), then the nearest venue.
+            key = (-price if long else price, self.network.mean_delay(self.name, v))
+            if best is None or key < best[0]:
+                best = (key, v, price, shown)
+        if best is None:
+            return
+        _, venue, price, shown = best
+        qty = min(abs(self.known_position), shown)
+        side = "SELL" if long else "BUY"
+        oid = self._new_id()
+        self.network.send(self.name, venue, NewOrder(oid, side, price, qty, ioc=True))
+        self.stats.unwinds.append(Unwind(self.simulator.time, venue, side, qty, price, oid,
+                                         self.known_position))
+        self._sent_to(venue)

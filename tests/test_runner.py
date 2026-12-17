@@ -251,7 +251,26 @@ def test_two_arbitrage_firms_get_separate_id_blocks():
     assert f2.id_start - f1.id_start >= 100_000_000
 
 
+def test_unwinding_firm_ends_flatter_and_pnl_stays_consistent():
+    from hftsim.metrics import all_firm_pnl
+
+    slow = [dict(l, delay=0.3) if "B" in (l["from"], l["to"]) else l for l in ARB["links"]]
+    hold = cfg(ARB, links=slow, horizon=600.0)
+    unwind = cfg(hold, firms=[dict(ARB["firms"][0], unwind=True)])
+    (h,) = all_firm_pnl(run(hold))
+    sim = run(unwind)
+    (u,) = all_firm_pnl(sim)
+    assert h.unwinds == 0 and u.unwinds > 0 and u.unwind_volume > 0
+    assert u.total == pytest.approx(u.cash + u.position * u.final_mid)
+    assert u.total == pytest.approx(u.matched + u.inventory)
+    firm = sim.endpoints["firm"]
+    assert len(firm.stats.unwinds) == u.unwinds
+    assert abs(u.position) <= abs(h.position) or abs(u.position) <= firm.max_qty
+
+
 @pytest.mark.parametrize("firm, message", [
+    ({"name": "firm", "strategy": "arbitrage", "unwind": 1}, "true or false"),
+    ({"name": "firm", "strategy": "arbitrage", "unwind": "yes"}, "true or false"),
     ({"name": "firm", "strategy": "arbitrage", "min_edge": 0}, "positive integer"),
     ({"name": "firm", "strategy": "arbitrage", "max_qty": 2.5}, "positive integer"),
     ({"name": "firm", "strategy": "arbitrage", "speed": 1}, "unknown key"),
