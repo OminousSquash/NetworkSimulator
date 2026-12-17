@@ -1,0 +1,23 @@
+# Two venues and one arbitrage firm on direct links.
+# The firm is close to A (0.3 ms) and further from B (2.1 ms).
+#   PYTHONPATH=src python3 run.py configs/arbitrage.yaml
+
+seed: 42
+horizon: 3600.0
+params: params/mine.yaml
+
+venues:
+  - name: A
+  - name: B
+
+firms:
+  - name: firm
+    strategy: arbitrage
+    subscribe: [A, B]
+    min_edge: 1          # ticks: act when one venue's bid exceeds the other's ask by this much
+    max_qty: 100         # shares per leg
+    max_position: 1000   # shares: skip attempts that could take inventory beyond this
+
+links:
+  - {from: A, to: firm, delay: 0.0003, both_ways: true}
+  - {from: B, to: firm, delay: 0.0021, both_ways: true}

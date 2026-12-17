@@ -1,19 +1,42 @@
-from typing import Iterator, Union, List
-from hftsim.messages import NewOrder, CancelOrder
+from typing import Iterator, Union
+from hftsim.messages import NewOrder, CancelOrder, TopOfBook, Trade
 import heapq
 
-Msg = Union[NewOrder, CancelOrder]
+Msg = Union[NewOrder, CancelOrder, Trade, TopOfBook]
 Event = tuple[float, str, Msg]
 
+
 class Simulator:
-    def __init__(self, sources: List[Iterator[Event]], exchanges: dict[str, object], horizon: float):
-        self.sources = sources
-        self.exchanges = exchanges
+    """Discrete-event loop. Created empty; endpoints (exchanges, firms) and
+    order-flow sources are added with register() and add_source() before
+    run(). It knows nothing about configuration files: see hftsim.runner."""
+
+    def __init__(self, horizon: float):
+        if horizon <= 0:
+            raise ValueError(f"horizon must be positive, got {horizon}")
         self.horizon = horizon
+        self.endpoints: dict[str, object] = {}  # name -> object with receive(msg)
+        self.sources: list[Iterator[Event]] = []
         self.event_heap = []
         self.seq = 0
         self.time = 0.0
+        self._started = False
 
+    def register(self, name: str, endpoint) -> None:
+        """Add a component that can be sent messages under this name."""
+        if self._started:
+            raise RuntimeError("cannot register endpoints after run() has started")
+        if name in self.endpoints:
+            raise ValueError(f"endpoint {name!r} registered twice")
+        if not callable(getattr(endpoint, "receive", None)):
+            raise TypeError(f"endpoint {name!r} has no receive(msg) method")
+        self.endpoints[name] = endpoint
+
+    def add_source(self, source: Iterator[Event]) -> None:
+        """Add an iterator of (time, endpoint name, msg) events, in time order."""
+        if self._started:
+            raise RuntimeError("cannot add sources after run() has started")
+        self.sources.append(source)
 
     def schedule(self, t: float, venue: str, msg: Msg) -> None:
         if t < self.time:
@@ -33,6 +56,10 @@ class Simulator:
         self._push(t, i, venue, msg)
 
     def run(self) -> None:
+        if self._started:
+            raise RuntimeError("run() can only be called once; build a new Simulator to rerun")
+        self._started = True
+
         # Prime the heap with the first event from each source
         for i in range(len(self.sources)):
             self._refill(i)
@@ -43,8 +70,11 @@ class Simulator:
                 break  # heap is ordered, so everything left is later too
 
             self.time = t
-            self.exchanges[venue].receive(msg)
+            try:
+                endpoint = self.endpoints[venue]
+            except KeyError:
+                raise KeyError(f"event at t={t} addressed to unknown endpoint {venue!r}") from None
+            endpoint.receive(msg)
 
-            if i is not None:  # events from sources are refilled; exchange events are not
+            if i is not None:  # events from sources are refilled; scheduled events are not
                 self._refill(i)
-

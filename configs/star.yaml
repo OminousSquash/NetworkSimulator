@@ -1,0 +1,25 @@
+# Star topology: the firm sits at a hub, and every venue connects to the hub.
+# Venue -> firm traffic goes venue -> hub -> firm, so delays add per hop.
+# The venue -> hub links have jitter (queueing on a shared network).
+
+seed: 42
+horizon: 3600.0
+params: params/mine.yaml
+
+venues:
+  - name: A
+  - name: B
+
+firms:
+  - name: firm
+    subscribe: [A, B]
+
+routers:
+  - name: hub
+
+links:
+  - {from: A, to: hub, delay: {model: jitter, base: 0.0010, jitter: 0.00005}}
+  - {from: hub, to: A, delay: 0.0010}
+  - {from: B, to: hub, delay: {model: jitter, base: 0.0025, jitter: 0.00005}}
+  - {from: hub, to: B, delay: 0.0025}
+  - {from: hub, to: firm, delay: 0.00001, both_ways: true}   # firm colocated at the hub

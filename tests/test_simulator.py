@@ -17,14 +17,24 @@ class RecordingExchange:
         self.log.append((self.sim_ref[0].time if self.sim_ref else None, self.name, msg))
 
 
+def new_sim(sources, endpoints, horizon):
+    """Build a Simulator through the register/add_source API."""
+    sim = Simulator(horizon)
+    for name, ep in endpoints.items():
+        sim.register(name, ep)
+    for src in sources:
+        sim.add_source(src)
+    return sim
+
+
 def order(i):
-    return NewOrder(order_id=i, side="BUY", price=100, size=1)
+    return NewOrder(order_id=i, side="BUY", price=100, quantity=1)
 
 
 def make(sources, venues=("A", "B"), horizon=100.0):
     log, ref = [], [None]
     exch = {v: RecordingExchange(v, log, ref) for v in venues}
-    sim = Simulator([iter(s) for s in sources], exch, horizon)
+    sim = new_sim([iter(s) for s in sources], exch, horizon)
     ref[0] = sim
     return sim, exch, log
 
@@ -81,8 +91,8 @@ def test_schedule_from_exchange_is_delivered_and_not_refilled():
                 sim.schedule(sim.time + 0.5, "A", order(99))
 
     box = [None]
-    sim = Simulator([iter([(1.0, "A", order(1)), (2.0, "A", order(2))])],
-                    {"A": Echo(box)}, horizon=10.0)
+    sim = new_sim([iter([(1.0, "A", order(1)), (2.0, "A", order(2))])],
+                  {"A": Echo(box)}, horizon=10.0)
     box[0] = sim
     sim.run()
     assert log == [(1.0, 1), (1.5, 99), (2.0, 2)]
@@ -120,12 +130,12 @@ def test_with_calibrated_flow_two_venues_deterministic():
     def run_once(seed):
         rng = np.random.default_rng(seed)
         r_mid, r_a, r_b = rng.spawn(3)
-        fund = FundamentalPrice.from_params(params["mid"], params["start_mid_ticks"], r_mid)
+        fund = FundamentalPrice.from_params(params["mid"], params["start_mid_ticks"], r_mid, horizon=120.0)
         srcs = [CalibratedFlow(params, fund, r_a, "A").events(60.0),
                 CalibratedFlow(params, fund, r_b, "B").events(60.0)]
         log, ref = [], [None]
         exch = {v: RecordingExchange(v, log, ref) for v in ("A", "B")}
-        sim = Simulator(srcs, exch, horizon=30.0)
+        sim = new_sim(srcs, exch, horizon=30.0)
         ref[0] = sim
         sim.run()
         return log
@@ -138,3 +148,28 @@ def test_with_calibrated_flow_two_venues_deterministic():
     assert {v for _, v, _ in log1} == {"A", "B"}
     assert [(t, v, repr(m)) for t, v, m in log1] == [(t, v, repr(m)) for t, v, m in log2]
     print(f"\n{len(log1)} events in 30s, ~{len(log1)/60:.1f}/s per venue")
+
+
+def test_register_rejects_duplicates_and_non_endpoints():
+    sim = Simulator(10.0)
+    sim.register("A", RecordingExchange("A", []))
+    with pytest.raises(ValueError):
+        sim.register("A", RecordingExchange("A", []))
+    with pytest.raises(TypeError):
+        sim.register("B", object())
+
+
+def test_run_only_once_and_no_registration_after_start():
+    sim = Simulator(10.0)
+    sim.run()
+    with pytest.raises(RuntimeError):
+        sim.run()
+    with pytest.raises(RuntimeError):
+        sim.register("A", RecordingExchange("A", []))
+    with pytest.raises(RuntimeError):
+        sim.add_source(iter([]))
+
+
+def test_non_positive_horizon_rejected():
+    with pytest.raises(ValueError):
+        Simulator(0.0)
